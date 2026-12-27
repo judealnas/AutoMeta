@@ -65,6 +65,7 @@ PARSER.add_argument(
     "-v", "--verbose", action="count", default=0, help="Increase verbosity."
 )
 add_metadata_arguments(PARSER, include_append_artists=True)
+PARSER.add_argument("--picture", help="Image file to set as the front cover.")
 
 WATCH_PARSER = argparse.ArgumentParser(
     prog="autometa watch", description="Manage metadata watch rules."
@@ -457,6 +458,17 @@ def _run_metadata(args: argparse.Namespace) -> int:
             continue
         metadata = config.get_tags_for_file(path) if config else {}
         metadata.update(cli_metadata)
+        picture_path = metadata.pop(Tags.PICTURE, None)
+        if picture_path is not None:
+            try:
+                if not isinstance(picture_path, (str, Path)):
+                    raise ValueError("picture must be a single image path")
+                if Tags.PICTURE not in cli_metadata:
+                    picture_path = args.rulefile.parent / picture_path
+                media.add_picture(Path(picture_path), replace_existing=True)
+            except (OSError, ValueError) as exc:
+                print(f"autometa: error: {exc}", file=sys.stderr)
+                return 2
         for tag, value in metadata.items():
             if tag == Tags.ARTIST:
                 artists = value.split(",") if isinstance(value, str) else value

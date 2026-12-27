@@ -1,9 +1,10 @@
 import base64
+import io
 import mimetypes
 import typing
 from pathlib import Path
 
-from mutagen import File, FileType
+from mutagen import File, FileType, MutagenError
 from mutagen.flac import FLAC, Picture
 from mutagen.id3 import APIC, Frames
 
@@ -116,68 +117,115 @@ class MusicFile:
         mime_type: str | None = None,
         picture_type: int = 3,
         description: str = "",
+        replace_existing: bool = False,
     ) -> None:
         """Add a picture/album art to the file.
 
-        Args:
-            image_path: Path to the image file
-            mime_type: MIME type of the image (auto-detected from file if not provided)
-            picture_type: Type of picture (default: 3 = front cover)
-                For common types:
-                - 3: Front cover
-                - 4: Back cover
-                - 0: Other
-                - 1: 32x32 pixels file icon
-                - 2: Other file icon
-            description: Optional description of the picture
+        The existing picture type is left intact by default. Set
+        replace_existing to replace all pictures of the requested type.
+
+        :param image_path: Path to the image file.
+        :type image_path: PathLike
+        :param mime_type: MIME type, detected from the image when omitted.
+        :type mime_type: str | None
+        :param picture_type: ID3 picture type, with 3 denoting a front cover.
+        :type picture_type: int
+        :param description: Optional picture description.
+        :type description: str
+        :param replace_existing: Whether to replace pictures of this type.
+        :type replace_existing: bool
+        :return: None.
+        :rtype: None
+        :raises OSError: If the image file cannot be read.
+        :raises ValueError: If the file does not contain a decodable image.
         """
         with open(image_path, "rb") as img_file:
             image_data = img_file.read()
 
-        # Auto-detect MIME type if not provided
+        # Decode the image before changing the audio file's in-memory tags.
+        from PIL import Image
+
+        try:
+            with Image.open(io.BytesIO(image_data)) as image:
+                image.load()
+                width, height = image.size
+                image_format = image.format
+                depth = len(image.getbands()) * 8
+        except (Image.DecompressionBombError, OSError, ValueError) as exc:
+            raise ValueError(f"Invalid image file {image_path}: {exc}") from exc
+
+        # Prefer the decoded image format so mismatched filename suffixes do not
+        # result in an incorrect embedded MIME type.
         if mime_type is None:
-            mime_type, _ = mimetypes.guess_type(image_path)
+            mime_type = Image.MIME.get(image_format)
+            if mime_type is None:
+                mime_type, _ = mimetypes.guess_type(image_path)
             if mime_type is None or not mime_type.startswith("image/"):
-                # Fallback to JPEG if detection fails
                 mime_type = "image/jpeg"
 
         if self._ext in (FileTypes.FLAC, FileTypes.OGG):
-            # FLAC uses Picture objects
             picture = Picture()
             picture.data = image_data
             picture.type = picture_type
             picture.mime = mime_type
             picture.desc = description
-
-            # Detect dimensions if possible
-            try:
-                import io
-
-                from PIL import Image  # type: ignore
-
-                img = Image.open(io.BytesIO(image_data))
-                picture.width, picture.height = img.size
-                picture.depth = img.mode == "RGB" and 24 or 32  # Simplified
-            except (ImportError, OSError, ValueError):
-                # PIL not available or error reading image, skip dimensions
-                pass
+            picture.width = width
+            picture.height = height
+            picture.depth = depth
 
             if isinstance(self._file, FLAC):
+                if replace_existing:
+                    retained = [
+                        p for p in self._file.pictures if p.type != picture_type
+                    ]
+                    self._file.clear_pictures()
+                    for existing in retained:
+                        self._file.add_picture(existing)
                 self._file.add_picture(picture)
             else:  # OGG Vorbis
-                pic_data = picture.write()
-                vcomment_value = base64.b64encode(pic_data).decode("ascii")
-                self._file["metadata_block_picture"] = [vcomment_value]
+                picture_values = []
+                for encoded in self._file.get("metadata_block_picture", []):
+                    if replace_existing:
+                        try:
+                            existing = Picture(base64.b64decode(encoded, validate=True))
+                        except (ValueError, MutagenError):
+                            # Keep unrecognized blocks rather than discarding other artwork.
+                            pass
+                        else:
+                            if existing.type == picture_type:
+                                continue
+                    picture_values.append(encoded)
+                picture_values.append(base64.b64encode(picture.write()).decode("ascii"))
+                self._file["metadata_block_picture"] = picture_values
 
         else:  # MP3
-            # MP3 uses APIC frames
-            self._file["APIC"] = APIC(
+            if self._file.tags is None:
+                self._file.add_tags()
+
+            picture = APIC(
                 encoding=3,  # UTF-8
                 mime=mime_type,
                 type=picture_type,
                 desc=description,
                 data=image_data,
             )
+            retained = [
+                frame
+                for frame in self._file.tags.getall("APIC")
+                if not replace_existing or frame.type != picture_type
+            ]
+            # Mutagen keys APIC frames by description, even across picture types.
+            descriptions = {frame.desc for frame in retained}
+            if picture.desc in descriptions:
+                label = description or (
+                    "Front cover" if picture_type == 3 else "Picture"
+                )
+                picture.desc = label
+                suffix = 2
+                while picture.desc in descriptions:
+                    picture.desc = f"{label} ({suffix})"
+                    suffix += 1
+            self._file.tags.setall("APIC", [*retained, picture])
 
     def save(self) -> None:
         """Save changes to the file."""

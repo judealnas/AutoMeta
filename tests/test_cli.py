@@ -1,13 +1,74 @@
-import logging
 import pathlib
+import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
 
-from autometa.cli import setup_logging, main, PARSER
+from autometa.cli import main
+from autometa.util.tempcpy import TemporaryCopy
 
 
 class MainFunctionTestCase(unittest.TestCase):
     """Test cases for main function."""
+
+    @patch("autometa.cli.glob.glob")
+    @patch("autometa.cli.MusicFile")
+    def test_main_picture_argument(self, mock_musicfile, mock_glob):
+        """Route the picture option through the picture API."""
+        mock_glob.return_value = ["test.mp3"]
+        mock_file = MagicMock()
+        mock_musicfile.return_value = mock_file
+
+        main(["test.mp3", "--picture", "cover.png"])
+
+        mock_file.add_picture.assert_called_once_with(
+            pathlib.Path("cover.png"), replace_existing=True
+        )
+        mock_file.save.assert_called_once()
+
+    @patch("autometa.cli.glob.glob")
+    @patch("autometa.cli.MusicFile")
+    def test_picture_rule_and_cli_override(self, mock_musicfile, mock_glob):
+        """Resolve rulefile paths next to the YAML and let the CLI override them."""
+        mock_glob.return_value = ["test.flac"]
+        with tempfile.TemporaryDirectory() as tmp:
+            rules = pathlib.Path(tmp) / "rules.yaml"
+            rules.write_text("defaults:\n  picture: front.jpg\n", encoding="utf-8")
+            args = ["test.flac", "--rulefile", str(rules)]
+            main(args)
+            media = mock_musicfile.return_value
+            media.add_picture.assert_called_once_with(
+                rules.parent / "front.jpg", replace_existing=True
+            )
+            main([*args, "--picture", "override.png"])
+            media.add_picture.assert_called_with(
+                pathlib.Path("override.png"), replace_existing=True
+            )
+            media.__setitem__.assert_not_called()
+
+    def test_main_bad_picture_does_not_modify_audio_file(self):
+        """Reject a bad image before saving requested metadata changes."""
+        source_root = pathlib.Path(__file__).parent
+        with tempfile.TemporaryDirectory() as temp_dir:
+            image_path = pathlib.Path(temp_dir) / "broken.png"
+            image_path.write_bytes(b"not an image")
+            for filename in ("silent.mp3", "silent.flac"):
+                with TemporaryCopy(source_root / filename) as audio_path:
+                    original_audio = pathlib.Path(audio_path).read_bytes()
+
+                    result = main(
+                        [
+                            str(audio_path),
+                            "--title",
+                            "Must not be saved",
+                            "--picture",
+                            str(image_path),
+                        ]
+                    )
+
+                    self.assertEqual(result, 2)
+                    self.assertEqual(
+                        pathlib.Path(audio_path).read_bytes(), original_audio
+                    )
 
     @patch("autometa.cli.glob.glob")
     @patch("autometa.cli.MusicFile")

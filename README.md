@@ -27,6 +27,9 @@ Apply metadata to multiple files using glob patterns:
 
 ```bash
 autometa **/*.mp3 --artist="Bob,Carol"
+
+# Replace the front cover image while retaining other picture types.
+autometa my_music.mp3 --picture=cover.jpg
 ```
 
 ### Configuration Files (Rulefiles)
@@ -111,6 +114,7 @@ autometa my_music.mp3 --rulefile=music_config.yaml --artist="CLI Artist"
 - `--track`: Track number
 - `--year`: Release year
 - `--genre`: Music genre
+- `--picture`: Replace the front cover of an MP3, FLAC or Ogg Vorbis file. A `picture` path in a rulefile is relative to that file. The CLI option takes precedence.
 - `--append-artists`: Append new artists instead of replacing
 
 **Subject to change**

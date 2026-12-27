@@ -7,6 +7,47 @@ from autometa.tags import Tags
 from autometa.util.tempcpy import TemporaryCopy
 
 
+def _make_image(path: pathlib.Path, color: tuple[int, int, int]) -> None:
+    """Write a small valid RGB image for picture metadata tests.
+
+    :param path: Destination image path.
+    :type path: pathlib.Path
+    :param color: RGB pixel color.
+    :type color: tuple[int, int, int]
+    :return: None.
+    :rtype: None
+    """
+    from PIL import Image
+
+    Image.new("RGB", (2, 2), color).save(path)
+
+
+def test_vorbis_picture_blocks():
+    """Append covers and replace only the front, keeping unknown Vorbis data."""
+    import base64
+    from unittest.mock import patch
+
+    from mutagen.flac import Picture
+
+    tags = {"metadata_block_picture": ["unrecognized"]}
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        patch("autometa.core.File", return_value=tags),
+    ):
+        media = MusicFile("sample.ogg")
+        image = pathlib.Path(tmp) / "cover.png"
+        _make_image(image, (10, 20, 30))
+        media.add_picture(image, picture_type=4)
+        media.add_picture(image)
+        assert len(tags["metadata_block_picture"]) == 3
+        _make_image(image, (30, 40, 50))
+        media.add_picture(image, replace_existing=True)
+        unknown, back, front = tags["metadata_block_picture"]
+        assert unknown == "unrecognized"
+        assert Picture(base64.b64decode(back)).type == 4
+        assert Picture(base64.b64decode(front)).data == image.read_bytes()
+
+
 class MusicFileMP3TestCase(unittest.TestCase):
     """Test MusicFile with MP3 files."""
 
@@ -108,61 +149,83 @@ class MusicFileMP3TestCase(unittest.TestCase):
             music = MusicFile(temp_copy)
             self.assertIsNone(music[Tags.COMMENT])
 
-    def test_add_picture_mp3(self):
-        """Test adding a picture to MP3 file."""
-        # Create a simple 1x1 pixel test image
-        with tempfile.NamedTemporaryFile(
-            suffix=".jpg", delete=False
-        ) as temp_img:
-            # Minimal JPEG header + data
-            temp_img.write(
-                b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01"
-                b"\x00\x01\x00\x00\xff\xdb\x00C\x00\x08\x06\x06\x07\x06"
-                b"\x05\x08\x07\x07\x07\t\t\x08\n\x0c\x14\r\x0c\x0b\x0b"
-                b"\x0c\x19\x12\x13\x0f\x14\x1d\x1a\x1f\x1e\x1d\x1a\x1c"
-                b"\x1c $.\' \",#\x1c\x1c(7),01444\x1f\'9=82<.342\xff"
-                b"\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00\xff"
-                b"\xc4\x00\x1f\x00\x00\x01\x05\x01\x01\x01\x01\x01\x01"
-                b"\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05"
-                b"\x06\x07\x08\t\n\x0b\xff\xc4\x00\xb5\x10\x00\x02\x01"
-                b"\x03\x03\x02\x04\x03\x05\x05\x04\x04\x00\x00\x01}\x01"
-                b"\x02\x03\x00\x04\x11\x05\x12!1A\x06\x13Qa\x07\"q\x14"
-                b"\x81\x91\xa1\x08#B\xb1\xc1\x15R\xd1\xf0$3br\x82\t\n"
-                b"\x16\x17\x18\x19\x1a%&\'()*456789:CDEFGHIJSTUVWXYZ"
-                b"cdefghijstuvwxyz\x83\x84\x85\x86\x87\x88\x89\x8a\x92"
-                b"\x93\x94\x95\x96\x97\x98\x99\x9a\xa2\xa3\xa4\xa5\xa6"
-                b"\xa7\xa8\xa9\xaa\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba"
-                b"\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xd2\xd3\xd4\xd5"
-                b"\xd6\xd7\xd8\xd9\xda\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8"
-                b"\xe9\xea\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xff"
-                b"\xda\x00\x08\x01\x01\x00\x00?\x00\xfb\xfe(\xff\xd9"
-            )
-            temp_img_path = temp_img.name
+    def test_replace_front_cover_mp3_preserves_other_picture_types(self):
+        """Replacing a front cover retains non-front pictures and tags."""
+        from mutagen.id3 import APIC
+        from mutagen.mp3 import MP3
 
-        try:
+        with tempfile.TemporaryDirectory() as image_dir:
+            image_root = pathlib.Path(image_dir)
+            back_path = image_root / "back.png"
+            first_cover_path = image_root / "first-cover.png"
+            replacement_path = image_root / "replacement.png"
+            _make_image(back_path, (10, 20, 30))
+            _make_image(first_cover_path, (40, 50, 60))
+            _make_image(replacement_path, (70, 80, 90))
+
             with TemporaryCopy(self.mp3_file) as temp_copy:
+                audio = MP3(temp_copy)
+                audio.tags.delall("APIC")
+                audio.tags.add(
+                    APIC(
+                        encoding=3,
+                        mime="image/png",
+                        type=4,
+                        desc="",
+                        data=back_path.read_bytes(),
+                    )
+                )
+                audio.tags.add(
+                    APIC(
+                        encoding=3,
+                        mime="image/png",
+                        type=3,
+                        desc="front",
+                        data=first_cover_path.read_bytes(),
+                    )
+                )
+                audio.save()
+
                 music = MusicFile(temp_copy)
-                music.add_picture(temp_img_path, picture_type=3)
+                music[Tags.TITLE] = "Retained title"
+                music.add_picture(
+                    replacement_path, picture_type=3, replace_existing=True
+                )
+                music.add_picture(
+                    replacement_path, picture_type=3, replace_existing=True
+                )
                 music.save()
 
-                # Verify picture was added by checking with mutagen
-                from mutagen.mp3 import MP3
+                pictures = MP3(temp_copy).tags.getall("APIC")
+                self.assertCountEqual([picture.type for picture in pictures], [3, 4])
+                front_cover = next(picture for picture in pictures if picture.type == 3)
+                back_cover = next(picture for picture in pictures if picture.type == 4)
+                self.assertEqual(front_cover.data, replacement_path.read_bytes())
+                self.assertEqual(back_cover.data, back_path.read_bytes())
+                self.assertEqual(MusicFile(temp_copy)[Tags.TITLE], "Retained title")
 
-                audio = MP3(temp_copy)
-                # Check for APIC frames (may have description appended)
-                apic_found = any(
-                    key.startswith("APIC") for key in audio.tags.keys()
+    def test_add_picture_mp3(self):
+        """Test adding a picture to an MP3 file."""
+        from mutagen.mp3 import MP3
+
+        with tempfile.TemporaryDirectory() as image_dir:
+            image_path = pathlib.Path(image_dir) / "cover.png"
+            _make_image(image_path, (20, 40, 60))
+
+            with TemporaryCopy(self.mp3_file) as temp_copy:
+                music = MusicFile(temp_copy)
+                music.add_picture(image_path, picture_type=3)
+                music.save()
+
+                pictures = MP3(temp_copy).tags.getall("APIC")
+                front_covers = [picture for picture in pictures if picture.type == 3]
+                self.assertTrue(front_covers)
+                inserted_picture = next(
+                    picture
+                    for picture in front_covers
+                    if picture.data == image_path.read_bytes()
                 )
-                self.assertTrue(apic_found, "APIC frame not found")
-                # Find the APIC frame and check its properties
-                for key in audio.tags.keys():
-                    if key.startswith("APIC"):
-                        self.assertEqual(audio.tags[key].type, 3)
-                        self.assertEqual(audio.tags[key].mime, "image/jpeg")
-                        break
-        finally:
-            # Clean up test image
-            pathlib.Path(temp_img_path).unlink()
+                self.assertEqual(inserted_picture.mime, "image/png")
 
 
 class MusicFileFLACTestCase(unittest.TestCase):
@@ -224,15 +287,9 @@ class MusicFileFLACTestCase(unittest.TestCase):
 
             # Verify all tags were set
             music_read = MusicFile(temp_copy)
-            self.assertEqual(
-                music_read[Tags.TITLE], "Multi Test Title FLAC"
-            )
-            self.assertEqual(
-                music_read[Tags.ARTIST], "Multi Test Artist FLAC"
-            )
-            self.assertEqual(
-                music_read[Tags.ALBUM], "Multi Test Album FLAC"
-            )
+            self.assertEqual(music_read[Tags.TITLE], "Multi Test Title FLAC")
+            self.assertEqual(music_read[Tags.ARTIST], "Multi Test Artist FLAC")
+            self.assertEqual(music_read[Tags.ALBUM], "Multi Test Album FLAC")
             self.assertEqual(music_read[Tags.GENRE], "Test Genre FLAC")
             self.assertEqual(music_read[Tags.YEAR], "2026")
 
@@ -288,53 +345,58 @@ class MusicFileFLACTestCase(unittest.TestCase):
             music = MusicFile(temp_copy)
             self.assertIsNone(music[Tags.COMMENT])
 
-    def test_add_picture_flac(self):
-        """Test adding a picture to FLAC file."""
-        # Create a simple 1x1 pixel test image
-        with tempfile.NamedTemporaryFile(
-            suffix=".jpg", delete=False
-        ) as temp_img:
-            # Minimal JPEG header + data
-            temp_img.write(
-                b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01"
-                b"\x00\x01\x00\x00\xff\xdb\x00C\x00\x08\x06\x06\x07\x06"
-                b"\x05\x08\x07\x07\x07\t\t\x08\n\x0c\x14\r\x0c\x0b\x0b"
-                b"\x0c\x19\x12\x13\x0f\x14\x1d\x1a\x1f\x1e\x1d\x1a\x1c"
-                b"\x1c $.\' \",#\x1c\x1c(7),01444\x1f\'9=82<.342\xff"
-                b"\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00\xff"
-                b"\xc4\x00\x1f\x00\x00\x01\x05\x01\x01\x01\x01\x01\x01"
-                b"\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05"
-                b"\x06\x07\x08\t\n\x0b\xff\xc4\x00\xb5\x10\x00\x02\x01"
-                b"\x03\x03\x02\x04\x03\x05\x05\x04\x04\x00\x00\x01}\x01"
-                b"\x02\x03\x00\x04\x11\x05\x12!1A\x06\x13Qa\x07\"q\x14"
-                b"\x81\x91\xa1\x08#B\xb1\xc1\x15R\xd1\xf0$3br\x82\t\n"
-                b"\x16\x17\x18\x19\x1a%&\'()*456789:CDEFGHIJSTUVWXYZ"
-                b"cdefghijstuvwxyz\x83\x84\x85\x86\x87\x88\x89\x8a\x92"
-                b"\x93\x94\x95\x96\x97\x98\x99\x9a\xa2\xa3\xa4\xa5\xa6"
-                b"\xa7\xa8\xa9\xaa\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba"
-                b"\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xd2\xd3\xd4\xd5"
-                b"\xd6\xd7\xd8\xd9\xda\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8"
-                b"\xe9\xea\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xff"
-                b"\xda\x00\x08\x01\x01\x00\x00?\x00\xfb\xfe(\xff\xd9"
-            )
-            temp_img_path = temp_img.name
+    def test_replace_front_cover_flac_preserves_other_picture_types(self):
+        """Replacing a front cover retains non-front pictures and tags."""
+        from mutagen.flac import FLAC
 
-        try:
+        with tempfile.TemporaryDirectory() as image_dir:
+            image_root = pathlib.Path(image_dir)
+            back_path = image_root / "back.png"
+            first_cover_path = image_root / "first-cover.png"
+            replacement_path = image_root / "replacement.png"
+            _make_image(back_path, (10, 20, 30))
+            _make_image(first_cover_path, (40, 50, 60))
+            _make_image(replacement_path, (70, 80, 90))
+
             with TemporaryCopy(self.flac_file) as temp_copy:
                 music = MusicFile(temp_copy)
-                music.add_picture(temp_img_path, picture_type=3)
+                music[Tags.TITLE] = "Retained title"
+                music.add_picture(back_path, picture_type=4)
+                music.add_picture(first_cover_path, picture_type=3)
+                music.add_picture(
+                    replacement_path, picture_type=3, replace_existing=True
+                )
+                music.add_picture(
+                    replacement_path, picture_type=3, replace_existing=True
+                )
                 music.save()
 
-                # Verify picture was added by checking with mutagen
-                from mutagen.flac import FLAC
+                pictures = FLAC(temp_copy).pictures
+                self.assertCountEqual([picture.type for picture in pictures], [3, 4])
+                front_cover = next(picture for picture in pictures if picture.type == 3)
+                back_cover = next(picture for picture in pictures if picture.type == 4)
+                self.assertEqual(front_cover.data, replacement_path.read_bytes())
+                self.assertEqual(back_cover.data, back_path.read_bytes())
+                self.assertEqual(MusicFile(temp_copy)[Tags.TITLE], "Retained title")
 
-                audio = FLAC(temp_copy)
-                self.assertGreater(len(audio.pictures), 0)
-                self.assertEqual(audio.pictures[0].type, 3)
-                self.assertEqual(audio.pictures[0].mime, "image/jpeg")
-        finally:
-            # Clean up test image
-            pathlib.Path(temp_img_path).unlink()
+    def test_add_picture_flac(self):
+        """Test adding a picture to a FLAC file."""
+        from mutagen.flac import FLAC
+
+        with tempfile.TemporaryDirectory() as image_dir:
+            image_path = pathlib.Path(image_dir) / "cover.png"
+            _make_image(image_path, (20, 40, 60))
+
+            with TemporaryCopy(self.flac_file) as temp_copy:
+                music = MusicFile(temp_copy)
+                music.add_picture(image_path, picture_type=3)
+                music.save()
+
+                pictures = FLAC(temp_copy).pictures
+                self.assertEqual(len(pictures), 1)
+                self.assertEqual(pictures[0].type, 3)
+                self.assertEqual(pictures[0].mime, "image/png")
+                self.assertEqual(pictures[0].data, image_path.read_bytes())
 
 
 if __name__ == "__main__":
